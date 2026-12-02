@@ -24,6 +24,7 @@ tab-size = 4
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -362,7 +363,38 @@ namespace Net {
 	string draw(const net_info& net, bool force_redraw = false, bool data_same = false);
 }
 
+namespace Dock {
+	extern int x, y, width, height, min_width, min_height;
+	extern bool shown, redraw;
+	extern int offset;
+	extern string box;
+
+	struct container_info {
+		string id, name, state, status;
+		bool running{};
+		uint64_t pids{}, mem{}, mem_limit{};
+		double cpu_p{}, net_rx{}, net_tx{};
+	};
+
+	struct row_info {
+		string id;
+		bool running{};
+	};
+	extern std::mutex mtx;
+	extern vector<row_info> rows;
+
+	auto collect(bool no_update = false) -> vector<container_info>&;
+
+	bool click(const string& key);
+
+	string pending_label(const string& id);
+	string armed_action(const string& id);
+
+	string draw(const vector<container_info>& containers, bool force_redraw = false, bool data_same = false);
+}
+
 namespace Proc {
+	string docker_name(const string& id);
 	extern atomic<int> numpids;
 
 	extern string box;
@@ -387,6 +419,7 @@ namespace Proc {
 		string name{};          // defaults to ""
 		string cmd{};           // defaults to ""
 		string short_cmd{};     // defaults to ""
+		string container{};
 		size_t threads{};
 		int name_offset{};
 		string user{};          // defaults to ""

@@ -213,6 +213,22 @@ namespace Input {
 
 	void process(const std::string_view key) {
 		if (key.empty()) return;
+		if (key.starts_with("mouse_scroll_") and Dock::shown) {
+			const auto& [col, line] = mouse_pos;
+			if (col >= Dock::x and col < Dock::x + Dock::width and line >= Dock::y and line < Dock::y + Dock::height) {
+				Dock::offset += (key.ends_with("up") ? -3 : 3);
+				atomic_wait(Runner::active);
+				Runner::run("all", true, false);
+				return;
+			}
+		}
+		if (key.starts_with("dock_")) {
+			if (Dock::click(string{key})) {
+				atomic_wait(Runner::active);
+				Runner::run("all", true, false);
+			}
+			return;
+		}
 		try {
 			auto filtering = Config::getB("proc_filtering");
 			auto vim_keys = Config::getB("vim_keys");
@@ -256,6 +272,14 @@ namespace Input {
 					Config::current_preset.reset();
 					Draw::calcSizes();
 					Draw::update_clock(true);
+					Runner::run("all", false, true);
+					return;
+				}
+				else if (key == "D") {
+					atomic_wait(Runner::active);
+					Config::current_preset = std::nullopt;
+					Config::toggle_box("docker");
+					Draw::calcSizes();
 					Runner::run("all", false, true);
 					return;
 				}

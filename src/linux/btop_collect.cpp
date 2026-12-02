@@ -28,6 +28,13 @@ tab-size = 4
 #include <optional>
 #include <ranges>
 #include <string_view>
+#include <chrono>
+#include <cstring>
+#include <sys/un.h>
+#include <sys/socket.h>
+#include <mutex>
+#include <thread>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3099,6 +3106,36 @@ namespace Net {
 }
 
 namespace Proc {
+	string docker_name(const string& id) {
+		static std::unordered_map<string, string> names;
+		if (auto it = names.find(id); it != names.end()) return it->second;
+		std::ifstream cfg("/var/lib/docker/containers/" + id + "/config.v2.json");
+		if (cfg.good()) {
+			string json((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+			const string key = "\"Name\":\"/";
+			if (auto k = json.find(key); k != string::npos) {
+				k += key.size();
+				if (auto e = json.find('"', k); e != string::npos and e > k) return names[id] = json.substr(k, e - k);
+			}
+		}
+		return id.substr(0, 12);
+	}
+
+	static string container_of(const std::filesystem::path& proc_dir) {
+		std::ifstream cg(proc_dir / "cgroup");
+		string line;
+		while (cg.good() and getline(cg, line)) {
+			for (const string tag : {"docker-", "/docker/"}) {
+				auto pos = line.find(tag);
+				if (pos == string::npos) continue;
+				pos += tag.size();
+				if (line.size() >= pos + 64 and line.find_first_not_of("0123456789abcdef", pos) >= pos + 64)
+					return docker_name(line.substr(pos, 64));
+			}
+		}
+		return "";
+	}
+
 
 	vector<proc_info> current_procs;
 	std::unordered_map<string, string> uid_user;
@@ -3361,6 +3398,8 @@ namespace Proc {
 					}
 					pread.close();
 					if (not new_proc.cmd.empty()) new_proc.cmd.pop_back();
+
+					new_proc.container = container_of(d.path());
 
 					pread.open(d.path() / "status");
 					if (not pread.good()) continue;
@@ -3655,5 +3694,238 @@ namespace Tools {
 			catch (const std::out_of_range&) {}
 		}
         throw std::runtime_error(fmt::format("Failed to get uptime from {}", Shared::procPath / "uptime"));
+	}
+}
+
+namespace Dock {
+	vector<container_info> containers;
+	std::mutex mtx;
+	vector<row_info> rows;
+
+	struct prev_sample {
+		uint64_t cpu_usec{}, rx{}, tx{};
+		std::chrono::steady_clock::time_point at;
+	};
+	struct armed_t {
+		string action;
+		std::chrono::steady_clock::time_point at;
+	};
+	static std::unordered_map<string, string> pending;
+	static std::unordered_map<string, armed_t> armed;
+	constexpr auto arm_timeout = std::chrono::seconds(4);
+
+	static string engine_request(const string& method, const string& path, int& code, int timeout_s = 5) {
+		code = 0;
+		const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd < 0) return "";
+		sockaddr_un addr{};
+		addr.sun_family = AF_UNIX;
+		std::strncpy(addr.sun_path, "/var/run/docker.sock", sizeof(addr.sun_path) - 1);
+		const timeval tv{timeout_s, 0};
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { close(fd); return ""; }
+		const string req = method + " " + path + " HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n";
+		if (write(fd, req.data(), req.size()) != (ssize_t)req.size()) { close(fd); return ""; }
+		string resp;
+		char buf[16384];
+		for (ssize_t n; (n = read(fd, buf, sizeof(buf))) > 0;) resp.append(buf, n);
+		close(fd);
+		if (resp.size() > 12 and resp.starts_with("HTTP/")) code = atoi(resp.substr(9, 3).c_str());
+		const auto body = resp.find("\r\n\r\n");
+		return body == string::npos ? "" : resp.substr(body + 4);
+	}
+
+	static string json_str(const string& json, const string& key, size_t from, size_t to) {
+		const string k = "\"" + key + "\":\"";
+		const auto pos = json.find(k, from);
+		if (pos == string::npos or pos >= to) return "";
+		const auto start = pos + k.size();
+		const auto end = json.find('"', start);
+		return end == string::npos ? "" : json.substr(start, end - start);
+	}
+
+	static vector<container_info> engine_list(bool& ok) {
+		int code;
+		const string json = engine_request("GET", "/containers/json?all=1", code);
+		vector<container_info> out;
+		ok = code == 200;
+		if (not ok) return out;
+		const string tag = "{\"Id\":\"";
+		for (size_t pos = json.find(tag); pos != string::npos;) {
+			const size_t next = json.find(tag, pos + tag.size());
+			const size_t end = next == string::npos ? json.size() : next;
+			container_info c;
+			c.id = json.substr(pos + tag.size(), 64);
+			const auto names = json.find("\"Names\":[\"/", pos);
+			if (names != string::npos and names < end) {
+				const auto start = names + 11;
+				c.name = json.substr(start, json.find('"', start) - start);
+			}
+			const auto state = json.find("},\"State\":\"", pos);
+			if (state != string::npos and state < end) {
+				c.state = json_str(json, "State", state, end);
+				c.status = json_str(json, "Status", state, end);
+			}
+			c.running = c.state == "running";
+			if (c.name.empty()) c.name = c.id.substr(0, 12);
+			out.push_back(std::move(c));
+			pos = next;
+		}
+		return out;
+	}
+
+	static uint64_t read_cg(const fs::path& file, const string& key = "") {
+		std::ifstream f(file);
+		if (not f.good()) return 0;
+		if (key.empty()) {
+			uint64_t v{};
+			f >> v;
+			return v;
+		}
+		string k;
+		uint64_t v;
+		while (f >> k >> v) if (k == key) return v;
+		return 0;
+	}
+
+	static void read_net(const string& pid, uint64_t& rx, uint64_t& tx) {
+		std::ifstream f(fs::path("/proc") / pid / "net" / "dev");
+		string line;
+		getline(f, line); getline(f, line);
+		while (getline(f, line)) {
+			const auto colon = line.find(':');
+			if (colon == string::npos) continue;
+			if (ltrim(line.substr(0, colon)) == "lo") continue;
+			std::istringstream in(line.substr(colon + 1));
+			uint64_t v, r{}, t{};
+			for (int i = 0; i < 9 and in >> v; ++i) {
+				if (i == 0) r = v;
+				if (i == 8) t = v;
+			}
+			rx += r; tx += t;
+		}
+	}
+
+	auto collect(bool no_update) -> vector<container_info>& {
+		if (Runner::stopping or (no_update and not containers.empty())) return containers;
+		static std::unordered_map<string, prev_sample> prev;
+		static const uint64_t host_mem = (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+		const auto now = std::chrono::steady_clock::now();
+
+		std::unordered_map<string, container_info> usage;
+		std::unordered_map<string, prev_sample> current;
+		std::error_code ec;
+		for (const fs::path root : {"/sys/fs/cgroup/system.slice", "/sys/fs/cgroup/docker"}) {
+			for (const auto& d : fs::directory_iterator(root, ec)) {
+				const string fname = d.path().filename();
+				string id;
+				if (fname.starts_with("docker-") and fname.ends_with(".scope")) id = fname.substr(7, fname.size() - 13);
+				else if (root.filename() == "docker") id = fname;
+				if (id.size() != 64 or id.find_first_not_of("0123456789abcdef") != string::npos) continue;
+
+				container_info c;
+				c.id = id;
+				c.name = Proc::docker_name(id);
+				c.state = "running";
+				c.running = true;
+				const auto& dir = d.path();
+				c.pids = read_cg(dir / "pids.current");
+				const uint64_t mem_cur = read_cg(dir / "memory.current");
+				const uint64_t inactive = read_cg(dir / "memory.stat", "inactive_file");
+				c.mem = mem_cur > inactive ? mem_cur - inactive : mem_cur;
+				c.mem_limit = read_cg(dir / "memory.max");
+				if (c.mem_limit == 0 or c.mem_limit > host_mem) c.mem_limit = host_mem;
+
+				prev_sample cur;
+				cur.at = now;
+				cur.cpu_usec = read_cg(dir / "cpu.stat", "usage_usec");
+				std::ifstream procs(dir / "cgroup.procs");
+				string pid;
+				if (getline(procs, pid) and not pid.empty()) read_net(pid, cur.rx, cur.tx);
+
+				if (auto it = prev.find(id); it != prev.end()) {
+					const double dt = std::chrono::duration<double>(cur.at - it->second.at).count();
+					if (dt > 0) {
+						if (cur.cpu_usec >= it->second.cpu_usec) c.cpu_p = (cur.cpu_usec - it->second.cpu_usec) / (dt * 1e6) * 100;
+						if (cur.rx >= it->second.rx) c.net_rx = (cur.rx - it->second.rx) / dt;
+						if (cur.tx >= it->second.tx) c.net_tx = (cur.tx - it->second.tx) / dt;
+					}
+				}
+				current[id] = cur;
+				usage[id] = std::move(c);
+			}
+		}
+		prev = std::move(current);
+
+		bool engine_ok{};
+		vector<container_info> found = engine_list(engine_ok);
+		if (engine_ok) {
+			for (auto& c : found) {
+				if (auto it = usage.find(c.id); it != usage.end()) {
+					auto& u = it->second;
+					u.state = c.state; u.status = c.status; u.name = c.name;
+					c = std::move(u);
+				}
+			}
+		}
+		else {
+			found.clear();
+			for (auto& [id, c] : usage) found.push_back(std::move(c));
+		}
+
+		rng::sort(found, [](const auto& a, const auto& b) { return a.name < b.name; });
+		containers = std::move(found);
+		return containers;
+	}
+
+	string pending_label(const string& id) {
+		std::lock_guard lock(mtx);
+		const auto it = pending.find(id);
+		return it == pending.end() ? "" : it->second;
+	}
+
+	string armed_action(const string& id) {
+		std::lock_guard lock(mtx);
+		const auto it = armed.find(id);
+		if (it == armed.end()) return "";
+		if (std::chrono::steady_clock::now() - it->second.at > arm_timeout) { armed.erase(it); return ""; }
+		return it->second.action;
+	}
+
+	bool click(const string& key) {
+		if (key.size() < 7) return false;
+		const char slot = key[5];
+		size_t row;
+		try { row = stoul(key.substr(6)); } catch (...) { return false; }
+
+		std::lock_guard lock(mtx);
+		if (row >= rows.size()) return false;
+		const auto [id, running] = rows.at(row);
+		if (pending.contains(id)) return false;
+
+		string action;
+		if (slot == 'a') action = running ? "restart" : "start";
+		else if (slot == 'b' and running) action = "stop";
+		else return false;
+
+		if (action != "start") {
+			const auto now = std::chrono::steady_clock::now();
+			const auto it = armed.find(id);
+			if (it == armed.end() or it->second.action != action or now - it->second.at > arm_timeout) {
+				armed[id] = {action, now};
+				return true;
+			}
+			armed.erase(it);
+		}
+
+		pending[id] = action == "stop" ? "stopping..." : action == "restart" ? "restarting..." : "starting...";
+		std::thread([id, action] {
+			int code;
+			engine_request("POST", "/containers/" + id + "/" + action + (action == "start" ? "" : "?t=10"), code, 60);
+			std::lock_guard lock(mtx);
+			pending.erase(id);
+		}).detach();
+		return true;
 	}
 }
